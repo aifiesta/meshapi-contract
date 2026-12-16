@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from meshapi_contract import classify_changes
 
 
@@ -43,6 +44,23 @@ def obj(properties: dict, required=()) -> dict:
 
 def ref(name: str) -> dict:
     return {"$ref": f"#/components/schemas/{name}"}
+
+
+def write_op(request_ref: str, response_ref="Other") -> dict:
+    return op(response_ref=response_ref, request_ref=request_ref)
+
+
+def write_spec(field_schema: dict) -> dict:
+    """A spec where `Q` is reachable from a requestBody and never from a response."""
+    return spec(
+        {"/v1/evaluate": {"post": write_op("Q")}},
+        {"Q": obj({"v": field_schema}), "Other": obj({"ok": {"type": "boolean"}})},
+    )
+
+
+def read_spec(field_schema: dict) -> dict:
+    """The same shape, but `Q` is what an operation RETURNS."""
+    return spec({"/v1/evaluate": {"post": op(response_ref="Q")}}, {"Q": obj({"v": field_schema})})
 
 
 def kinds(changes) -> set[str]:
@@ -310,6 +328,198 @@ class TestUnionMembers:
         )
 
         assert breaking(classify_changes(before, after))
+
+    def test_a_scalar_becoming_a_union_is_additive_on_a_schema_the_caller_writes(self):
+        """`string` -> `string | object | array` on a request body refuses nothing a
+        caller could send before, so it is the same widening as a union that gained
+        a member."""
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}, {"type": "array"}]}
+
+        changes = classify_changes(write_spec({"type": "string"}), write_spec(after))
+
+        assert kinds(changes) == {"union_member_added"}
+        assert not breaking(changes)
+
+    def test_the_same_widening_on_a_schema_the_caller_reads_is_breaking(self):
+        """A response field's new member arrives at runtime in an SDK typed for the
+        old one, so the direction is what decides."""
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+
+        assert breaking(classify_changes(read_spec({"type": "string"}), read_spec(after)))
+
+    def test_a_schema_used_in_both_directions_gets_the_strict_verdict(self):
+        def both(field):
+            return spec(
+                {"/v1/evaluate": {"post": op(response_ref="Q", request_ref="Q")}},
+                {"Q": obj({"v": field})},
+            )
+
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+
+        assert breaking(classify_changes(both({"type": "string"}), both(after)))
+
+    @pytest.mark.parametrize(
+        "null_member",
+        [
+            {"type": "null"},
+            {"type": ["object", "null"]},
+            {"enum": [None]},
+            {"const": None},
+            {"anyOf": [{"type": "object"}, {"type": "null"}]},
+            {},
+        ],
+        ids=["type-null", "type-list", "enum", "const", "nested-union", "empty-schema"],
+    )
+    def test_every_spelling_of_nullable_keeps_the_breaking_verdict(self, null_member):
+        """The exclusion is only worth the shapes it recognises — one spelling
+        covered would leave the rest as a way around it."""
+        after = {"anyOf": [{"type": "string"}, null_member]}
+
+        assert breaking(classify_changes(write_spec({"type": "string"}), write_spec(after)))
+
+    def test_a_ref_to_a_null_alias_keeps_the_breaking_verdict(self):
+        def s(field):
+            return spec(
+                {"/v1/evaluate": {"post": write_op("Q")}},
+                {
+                    "Q": obj({"v": field}),
+                    "Other": obj({"ok": {"type": "boolean"}}),
+                    "Nothing": {"type": "null"},
+                },
+            )
+
+        after = {"anyOf": [{"type": "string"}, ref("Nothing")]}
+
+        assert breaking(classify_changes(s({"type": "string"}), s(after)))
+
+    def test_an_existing_union_gaining_null_is_breaking(self):
+        """Closes the two-step path: without this, `string` -> `string | object`
+        then `-> | null` would reach an SDK with no breaking verdict ever raised."""
+        before = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}, {"type": "null"}]}
+
+        assert breaking(classify_changes(write_spec(before), write_spec(after)))
+
+    def test_a_union_that_was_already_nullable_still_widens(self):
+        """The rule is about GAINING null, not about having it."""
+        before = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}, {"type": "null"}]}
+
+        assert not breaking(classify_changes(write_spec(before), write_spec(after)))
+
+    def test_an_unchanged_sibling_keyword_does_not_block_the_widening(self):
+        """Most optional request fields carry a `default`; requiring no sibling at
+        all would mean the rule never fired on them."""
+        before = {"type": "string", "default": "x"}
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}], "default": "x"}
+
+        changes = classify_changes(write_spec(before), write_spec(after))
+
+        assert kinds(changes) == {"union_member_added"}
+        assert not breaking(changes)
+
+    def test_a_narrowing_sibling_still_blocks_the_widening(self):
+        """A keyword beside `anyOf` applies to every branch, so it can take back
+        what the added member gave."""
+        before = {"type": "string"}
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}], "maxLength": 4}
+
+        assert breaking(classify_changes(write_spec(before), write_spec(after)))
+
+    def test_a_narrowed_member_still_blocks_the_widening(self):
+        before = {"type": "string"}
+        after = {"anyOf": [{"type": "string", "maxLength": 4}, {"type": "object"}]}
+
+        assert breaking(classify_changes(write_spec(before), write_spec(after)))
+
+    def test_a_union_that_drops_the_old_type_is_breaking(self):
+        before = {"type": "string"}
+        after = {"anyOf": [{"type": "object"}, {"type": "array"}]}
+
+        assert breaking(classify_changes(write_spec(before), write_spec(after)))
+
+    def test_flipping_a_ref_alias_to_null_is_reported(self):
+        """Round 2 of the two-step path: the union gained a `$ref` member in one
+        release and that alias becomes `null` in the next. A schema's own body was
+        never diffed, so this produced no change at all."""
+
+        def s(maybe):
+            return spec(
+                {"/v1/evaluate": {"post": write_op("Q")}},
+                {
+                    "Q": obj({"v": {"anyOf": [{"type": "string"}, ref("Maybe")]}}),
+                    "Other": obj({"ok": {"type": "boolean"}}),
+                    "Maybe": maybe,
+                },
+            )
+
+        changes = classify_changes(s({"type": "object"}), s({"type": "null"}))
+
+        assert changes, "a schema flipped to null produced no change at all"
+        assert breaking(changes)
+
+    def test_a_null_ref_added_inside_array_items_is_breaking(self):
+        """The array recursion dropped the schema map, so a `$ref` to null was
+        invisible there while the inline spelling was caught."""
+
+        def s(members):
+            return spec(
+                {"/v1/evaluate": {"post": write_op("Q")}},
+                {
+                    "Q": obj({"v": {"type": "array", "items": {"anyOf": members}}}),
+                    "Other": obj({"ok": {"type": "boolean"}}),
+                    "Nothing": {"type": "null"},
+                },
+            )
+
+        before = [{"type": "string"}, {"type": "object"}]
+
+        assert breaking(classify_changes(s(before), s([*before, ref("Nothing")])))
+
+    def test_an_alias_flipped_to_null_in_the_same_commit_is_still_a_gain(self):
+        """Old members resolve against the OLD spec: resolving both sides against
+        the new one would read the old side as already nullable."""
+        before = spec(
+            {"/v1/evaluate": {"post": write_op("Q")}},
+            {
+                "Q": obj({"v": {"anyOf": [{"type": "string"}, ref("Alias")]}}),
+                "Other": obj({"ok": {"type": "boolean"}}),
+                "Alias": {"type": "object"},
+            },
+        )
+        after = spec(
+            {"/v1/evaluate": {"post": write_op("Q")}},
+            {
+                "Q": obj({"v": {"anyOf": [{"type": "string"}, ref("Alias"), {"type": "null"}]}}),
+                "Other": obj({"ok": {"type": "boolean"}}),
+                "Alias": {"type": "null"},
+            },
+        )
+
+        assert breaking(classify_changes(before, after))
+
+    def test_an_unfollowable_response_ref_makes_everything_strict(self):
+        """A shared `#/components/responses/*` hides the read direction, so the walk
+        claims no schema is write-only rather than guessing."""
+
+        def s(field):
+            return spec(
+                {
+                    "/v1/evaluate": {
+                        "post": {
+                            "requestBody": {
+                                "content": {"application/json": {"schema": ref("Q")}}
+                            },
+                            "responses": {"200": {"$ref": "#/components/responses/Shared"}},
+                        }
+                    }
+                },
+                {"Q": obj({"v": field})},
+            )
+
+        after = {"anyOf": [{"type": "string"}, {"type": "object"}]}
+
+        assert breaking(classify_changes(s({"type": "string"}), s(after)))
 
     def test_a_widened_array_item_type_that_is_not_a_union_is_breaking(self):
         before = spec(schemas={"Msg": obj({"ids": {"type": "array", "items": {"type": "string"}}})})

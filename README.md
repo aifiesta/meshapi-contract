@@ -11,7 +11,8 @@ Pure Python, standard library only, no runtime dependencies.
   snapshots diff on contract changes alone.
 - `classify_changes(before, after)` returns every difference as a `Change(kind, detail,
   breaking)`. Removals, type changes, newly required inputs, tightened constraints and
-  changed defaults are breaking. Additions and relaxations are not.
+  changed defaults are breaking. Additions and relaxations are not. A type that only
+  gained a union member is a relaxation — see the widening rule below.
 - `published_a_new_version(before, after)` reports whether `after` introduces a dated
   API version that `before` did not, which is the usual reason to accept a breaking change.
 - `render(spec)` produces the canonical JSON text for a committed baseline file.
@@ -67,5 +68,14 @@ uv run pytest -q
 
 - Schema `$ref`s are compared by name and not resolved. A field removed from a shared
   schema is reported once, not once per operation that uses it.
-- Ambiguous changes are reported as breaking so a reviewer decides. The classifier does
-  not try to be clever about widened types.
+- Ambiguous changes are reported as breaking so a reviewer decides.
+- A widened type is the one exception. `A | B` -> `A | B | C` accepts everything it did
+  before, and so does `A` -> `A | B`, so both report `union_member_added` rather than
+  `type_changed`. The second form applies only to a schema reachable from a
+  `requestBody` and never from a response: a caller WRITES those, while a new member on
+  a field it reads arrives at runtime in an SDK typed for the old shape. A schema used
+  in both directions is treated as read.
+- Gaining `null` is never a widening, in either form. It makes a generated field
+  `Optional[T]`, which is a source change whichever way the field travels. Every
+  spelling counts — `type: "null"`, `type: [..., "null"]`, `enum: [null]`, `const: null`,
+  a nested union, an empty schema, and a `$ref` to any of those.
