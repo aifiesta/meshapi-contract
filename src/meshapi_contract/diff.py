@@ -68,7 +68,14 @@ def _type_signature(schema: Any) -> str:
     return str(declared)
 
 
-def _only_widens(old: Any, new: Any) -> bool:
+def _only_widens(
+    old: Any,
+    new: Any,
+    *,
+    allow_first_member: bool = False,
+    old_schemas: dict[str, dict] | None = None,
+    new_schemas: dict[str, dict] | None = None,
+) -> bool:
     # Deep equality, not _type_signature: that rendering drops validation keywords,
     # so a shrunk maxLength beside an added member would read as a pure addition.
     if old == new:
@@ -77,16 +84,91 @@ def _only_widens(old: Any, new: Any) -> bool:
         return False
 
     if old.get("type") == "array" and new.get("type") == "array":
-        return _only_widens(old.get("items"), new.get("items")) and _without(
+        return _only_widens(old.get("items"), new.get("items"), allow_first_member=allow_first_member, old_schemas=old_schemas, new_schemas=new_schemas) and _without(
             old, "items"
         ) == _without(new, "items")
 
-    # An added alternative that nobody could send before rejects nothing.
+    # An added alternative that nobody could send before rejects nothing — except
+    # `null`, which makes a generated SDK's field Optional[T] and so is a source
+    # change for a caller that reads it.
     old_members, new_members = old.get("anyOf"), new.get("anyOf")
     if isinstance(old_members, list) and isinstance(new_members, list):
         if _without(old, "anyOf") != _without(new, "anyOf"):
             return False
-        return all(any(_only_widens(o, n) for n in new_members) for o in old_members)
+        if _gained_null(old_members, new_members, old_schemas, new_schemas):
+            return False
+        return all(
+            any(
+                _only_widens(o, n, allow_first_member=allow_first_member, old_schemas=old_schemas, new_schemas=new_schemas)
+                for n in new_members
+            )
+            for o in old_members
+        )
+
+    # A bare schema becoming a union is the same widening as a union gaining its
+    # fifth member, but only where a caller WRITES the field: on one it reads, the
+    # new member is a shape its SDK is not typed for. Hence the call-site opt-in.
+    if allow_first_member and old_members is None and isinstance(new_members, list):
+        if _gained_null([old], new_members, old_schemas, new_schemas):
+            return False
+        # Every sibling must be one the old schema already carried, unchanged. Keys
+        # the old schema had and the new one does not are fine: those moved into the
+        # member, where the match below checks them.
+        siblings_held = all(
+            key in old and old[key] == value for key, value in _without(new, "anyOf").items()
+        )
+        if not siblings_held:
+            return False
+        # Matched against the old schema minus whatever stayed behind as a sibling:
+        # those keys still apply to every branch, so a member need not repeat them.
+        kept = _without(new, "anyOf")
+        old_core = {k: v for k, v in old.items() if k not in kept}
+        return any(
+            _only_widens(old_core, n, allow_first_member=allow_first_member, old_schemas=old_schemas, new_schemas=new_schemas)
+            for n in new_members
+        )
+    return False
+
+
+def _gained_null(
+    old_members: list,
+    new_members: list,
+    old_schemas: dict | None = None,
+    new_schemas: dict | None = None,
+) -> bool:
+    # Each side resolves against its OWN spec: an alias flipped to null in the same
+    # commit would otherwise read as already-nullable on the old side.
+    return any(_is_null(n, new_schemas) for n in new_members) and not any(
+        _is_null(o, old_schemas) for o in old_members
+    )
+
+
+def _is_null(schema: Any, schemas: dict | None = None, _seen: frozenset = frozenset()) -> bool:
+    """Every spelling of "this may be null", since the exclusion above is only worth
+    as much as the shapes it recognises."""
+    if schema is True or schema == {}:
+        return True
+    if not isinstance(schema, dict):
+        return False
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+        name = ref.rsplit("/", 1)[-1]
+        if name in _seen or not schemas or name not in schemas:
+            return False
+        return _is_null(schemas[name], schemas, _seen | {name})
+    declared = schema.get("type")
+    if declared == "null" or (isinstance(declared, list) and "null" in declared):
+        return True
+    if "const" in schema and schema["const"] is None:
+        return True
+    if isinstance(schema.get("enum"), list) and None in schema["enum"]:
+        return True
+    if schema.get("nullable") is True:  # OpenAPI 3.0 spelling
+        return True
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        members = schema.get(combinator)
+        if isinstance(members, list) and any(_is_null(m, schemas, _seen) for m in members):
+            return True
     return False
 
 
@@ -138,6 +220,9 @@ def _operation_changes(before: dict, after: dict) -> Iterable[Change]:
 
 def _schema_changes(before: dict, after: dict) -> Iterable[Change]:
     old, new = _schemas(before), _schemas(after)
+    # Intersected: a schema a caller only writes TODAY but read before is one whose
+    # readers are still out there, so the stricter verdict is the safe one.
+    write_only = _write_only_schemas(before) & _write_only_schemas(after)
 
     for name in sorted(set(old) - set(new)):
         yield Change(
@@ -147,10 +232,68 @@ def _schema_changes(before: dict, after: dict) -> Iterable[Change]:
         )
 
     for name in sorted(set(old) & set(new)):
-        yield from _one_schema_changes(name, old[name], new[name])
+        yield from _one_schema_changes(
+            name,
+            old[name],
+            new[name],
+            write_only=name in write_only,
+            old_schemas=old,
+            new_schemas=new,
+        )
 
 
-def _one_schema_changes(name: str, old: dict, new: dict) -> Iterable[Change]:
+def _write_only_schemas(spec: dict) -> set[str]:
+    """Schemas reachable from a request body and never from a response."""
+    schemas = _schemas(spec)
+    from_requests: set[str] = set()
+    from_responses: set[str] = set()
+    for operation in operations(spec).values():
+        body = operation.get("requestBody")
+        if isinstance(body, dict):
+            from_requests |= _closure(_refs(body), schemas)
+        for response in (operation.get("responses") or {}).values():
+            if not isinstance(response, dict):
+                continue
+            if _has_unresolvable_ref(response):
+                return set()
+            from_responses |= _closure(_refs(response), schemas)
+    return from_requests - from_responses
+
+
+def _has_unresolvable_ref(node: Any) -> bool:
+    """A `$ref` outside `#/components/schemas/` — a shared response, say — that the
+    reachability walk cannot follow."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and not ref.startswith("#/components/schemas/"):
+            return True
+        return any(_has_unresolvable_ref(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_unresolvable_ref(v) for v in node)
+    return False
+
+
+def _closure(seeds: Iterable[str], schemas: dict) -> set[str]:
+    seen: set[str] = set()
+    queue = list(seeds)
+    while queue:
+        name = queue.pop()
+        if name in seen or name not in schemas:
+            continue
+        seen.add(name)
+        queue.extend(_refs(schemas[name]))
+    return seen
+
+
+def _one_schema_changes(
+    name: str,
+    old: dict,
+    new: dict,
+    *,
+    write_only: bool = False,
+    old_schemas: dict[str, dict] | None = None,
+    new_schemas: dict[str, dict] | None = None,
+) -> Iterable[Change]:
     old_props, new_props = _properties(old), _properties(new)
 
     for field in sorted(set(old_props) - set(new_props)):
@@ -163,7 +306,13 @@ def _one_schema_changes(name: str, old: dict, new: dict) -> Iterable[Change]:
         new_type = _type_signature(new_props[field])
         # A union that only gained a member accepts strictly more, so no working request is refused.
         if old_type != new_type:
-            widened = _only_widens(old_props[field], new_props[field])
+            widened = _only_widens(
+                old_props[field],
+                new_props[field],
+                allow_first_member=write_only,
+                old_schemas=old_schemas,
+                new_schemas=new_schemas,
+            )
             yield Change(
                 kind="union_member_added" if widened else "type_changed",
                 detail=f"{name}.{field}: {old_type} -> {new_type}",
@@ -177,6 +326,20 @@ def _one_schema_changes(name: str, old: dict, new: dict) -> Iterable[Change]:
             yield Change(kind="field_now_required", detail=f"{name}.{field}", breaking=True)
     for field in sorted(_required(old) - _required(new)):
         yield Change(kind="field_no_longer_required", detail=f"{name}.{field}", breaking=False)
+
+    # A schema with no properties is its own type — an alias flipped to `null` is
+    # otherwise invisible here, which reopens the two-step path `_gained_null` closes.
+    if not old_props and not new_props:
+        old_sig, new_sig = _type_signature(old), _type_signature(new)
+        if old_sig != new_sig:
+            yield Change(
+                kind="schema_type_changed",
+                detail=f"{name}: {old_sig} -> {new_sig}",
+                breaking=not _only_widens(
+                    old, new, allow_first_member=write_only, old_schemas=old_schemas,
+                    new_schemas=new_schemas,
+                ),
+            )
 
     old_enum, new_enum = _enum(old), _enum(new)
     if old_enum is not None and new_enum is not None:

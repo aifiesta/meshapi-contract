@@ -30,6 +30,7 @@ _SCHEMA_KINDS = frozenset(
         "default_changed",
         "constraint_changed",
         "schema_removed",
+        "schema_type_changed",
     }
 )
 
